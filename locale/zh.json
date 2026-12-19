@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GPT 模式",
+    "description": "在输入框加入「持续」和「1.5×」开关：持续模式用 DSH 目标自动续跑（所有模型，模拟）；1.5× 加速对 GPT 走 service_tier=fast。"
+  }
+}

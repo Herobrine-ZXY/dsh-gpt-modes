@@ -1,0 +1,48 @@
+{
+  "name": "dsh-gpt-modes",
+  "version": "0.1.0",
+  "private": true,
+  "description": "GPT composer modes for DSH: OpenAI fast mode (service_tier=fast) for GPT models and a simulated persistent mode via DSH goals for every model.",
+  "type": "module",
+  "main": "./index.js",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.20.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Herobrine-ZXY/dsh-gpt-modes.git"
+  },
+  "homepage": "https://github.com/Herobrine-ZXY/dsh-gpt-modes#readme",
+  "bugs": {
+    "url": "https://github.com/Herobrine-ZXY/dsh-gpt-modes/issues"
+  },
+  "scripts": {
+    "test": "node test/host.test.mjs"
+  }
+}

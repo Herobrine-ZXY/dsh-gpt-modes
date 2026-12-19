@@ -1,0 +1,5 @@
+- insert:
+    - id: gpt-modes
+      name: dsh-gpt-modes
+      config:
+        maxGoalRounds: 64

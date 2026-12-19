@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GPT modes",
+    "description": "Adds composer controls for GPT fast mode (service_tier=fast) and a simulated persistent mode backed by DSH goals."
+  }
+}
