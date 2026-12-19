@@ -3,12 +3,18 @@
  *
  * Two per-conversation switches, stored in this plugin's Config (`sessions`):
  *
- *  · Fast (1.5×) — OpenAI "fast mode". For GPT models served by OpenAI /
- *    Tokens Anywhere, add `service_tier: "fast"` to the outbound Responses /
- *    Chat Completions request. A `llm-pi-ai/request-headers` waterfall listener
- *    marks the inference request, and a process-wide fetch wrapper applies the
- *    body field (pi-ai already knows `serviceTier`, but the DSH adapter does not
- *    expose it; this avoids forking the bundled adapter).
+ *  · Fast (1.5×) — OpenAI "fast mode". For GPT-family models, add
+ *    `service_tier: "fast"` to the outbound Responses / Chat Completions
+ *    request. A `llm-pi-ai/request-headers` waterfall listener marks inference
+ *    requests, and a process-wide fetch wrapper applies the body field (pi-ai
+ *    already knows `serviceTier`, but the DSH adapter does not expose it; this
+ *    avoids forking the bundled adapter).
+ *
+ *    Which models get the switch is capability-driven rather than a fixed list:
+ *    any GPT-family id on an adapter that can carry our marker is eligible,
+ *    and if a provider rejects service_tier the wrapper retries without it and
+ *    remembers that route/model pair as unsupported. New GPT models therefore
+ *    work without a code change.
  *
  *  · Persistent (simulated) — all models. When a user message arrives in a
  *    session with this on, a DSH goal is created from the message objective.
@@ -26,10 +32,13 @@ export const inject = []
 
 const ENTRY_ID = 'gpt-modes'
 const FAST_HEADER = 'x-dsh-gpt-modes-fast'
-/** Models that OpenAI lists for fast mode today. */
-const FAST_MODEL_RE = /^gpt-6\.[23]-(?:astra|sol)(?:[-._].*)?$/i
-/** Routes whose wire API forwards service_tier. Cephalon / DeepSeek routes do not. */
-const FAST_PROVIDER_RE = /^(?:openai|openai-codex|tokens-anywhere)(?:[-._].*)?$/i
+/**
+ * Structural GPT-family match. Deliberately not a version list: a new GPT
+ * release is eligible as soon as it appears. The client only offers the switch
+ * for providers whose adapter can carry our marker, and the fetch wrapper
+ * falls back automatically when a provider rejects service_tier.
+ */
+const GPT_FAMILY_RE = /^(?:gpt|chatgpt|o\d)(?:[-._]|$)/i
 const MAX_OBJECTIVE_CHARS = 16000
 const DEFAULT_MAX_GOAL_ROUNDS = 64
 
@@ -118,7 +127,7 @@ function emitLog(ctx, level, message) {
 const HUB_KEY = Symbol.for('dsh-gpt-modes.fetch-hub')
 
 function isGptModel(model) {
-  return typeof model === 'string' && /^gpt(?:[-._]|$)/i.test(model)
+  return typeof model === 'string' && GPT_FAMILY_RE.test(model)
 }
 
 function patchInitHeaders(input, init) {
@@ -167,16 +176,18 @@ async function rewriteRequest(input, init) {
   body.service_tier = 'fast'
   const text = JSON.stringify(body)
   headers.delete('content-length')
-  return { isRequest, url, changed: true, headers, text }
+  return { isRequest, url, changed: true, headers, text, originalText: rawBody, model: String(body.model) }
 }
 
 function acquireFetchPatch(logOnce) {
   const g = globalThis
   let hub = g[HUB_KEY]
   if (hub === undefined || hub === null) {
-    hub = { users: 0, original: undefined, wrapper: undefined, logged: new Set() }
+    hub = { users: 0, original: undefined, wrapper: undefined, unsupported: new Set() }
     g[HUB_KEY] = hub
   }
+  if (!(hub.unsupported instanceof Set)) hub.unsupported = new Set()
+  const unsupported = hub.unsupported
   const users = hub.users
   if (users === 0) {
     const original = g.fetch
@@ -190,27 +201,48 @@ function acquireFetchPatch(logOnce) {
       }
       if (rewritten === undefined || rewritten === null) return original.call(this, input, init)
 
-      const { isRequest, url, changed, text } = rewritten
-      if (changed && typeof logOnce === 'function') {
-        try {
-          const key = `${url} ${String(init && init.body ? '' : '')}`
-          if (!hub.logged.has(key)) {
-            hub.logged.add(key)
-            logOnce(url)
-          }
-        } catch {
-          // ignore logging failures
+      const { isRequest, url, changed, headers, text, originalText, model } = rewritten
+      const send = (bodyText) => {
+        if (isRequest) {
+          const nextInit = { headers }
+          if (bodyText !== undefined) nextInit.body = bodyText
+          return original.call(this, new Request(input, nextInit))
         }
+        const nextInit = { ...(init || {}), headers }
+        if (bodyText !== undefined) nextInit.body = bodyText
+        return original.call(this, input, nextInit)
       }
 
-      if (isRequest) {
-        const nextInit = { headers: rewritten.headers }
-        if (changed) nextInit.body = text
-        return original.call(this, new Request(input, nextInit))
+      if (!changed) return send(undefined)
+
+      // Key a learned rejection by endpoint + model. If this route already
+      // rejected service_tier, don't pay for the failed attempt again.
+      const key = `${String(url).split('?')[0]} ${String(model).toLowerCase()}`
+      if (unsupported.has(key)) return send(originalText)
+
+      const first = await send(text)
+      if (first.ok || ![400, 404, 422].includes(first.status)) return first
+
+      // The provider may not know service_tier. Retry the same request without
+      // it; only remember the rejection when that fallback actually succeeds,
+      // so an unrelated 4xx doesn't permanently disable fast mode for a route.
+      try {
+        await first.body?.cancel?.()
+      } catch {
+        // best effort
       }
-      const nextInit = { ...(init || {}), headers: rewritten.headers }
-      if (changed) nextInit.body = text
-      return original.call(this, input, nextInit)
+      const second = await send(originalText)
+      if (second.ok) {
+        unsupported.add(key)
+        if (typeof logOnce === 'function') {
+          try {
+            logOnce(`service_tier=fast rejected by ${key}; using standard mode for this route`)
+          } catch {
+            // ignore logging failures
+          }
+        }
+      }
+      return second
     }
     g.fetch = hub.wrapper
   }
@@ -353,9 +385,8 @@ export function apply(ctx, config = {}) {
         const sessionId = String(request.sessionId === undefined ? '' : request.sessionId)
         if (sessionId.length > 0) {
           const entry = sessionOf(sessionId)
-          const provider = String(request.provider === undefined ? '' : request.provider)
           const model = String(request.model === undefined ? '' : request.model)
-          if (entry !== undefined && entry.fast && FAST_PROVIDER_RE.test(provider) && FAST_MODEL_RE.test(model)) {
+          if (entry !== undefined && entry.fast && GPT_FAMILY_RE.test(model)) {
             headers.set(FAST_HEADER, '1')
           }
         }
@@ -366,7 +397,7 @@ export function apply(ctx, config = {}) {
     return next()
   }
 
-  const releaseFetch = acquireFetchPatch((url) => emitLog(ctx, 'info', `applied service_tier=fast to ${url}`))
+  const releaseFetch = acquireFetchPatch((message) => emitLog(ctx, 'info', message))
 
   try {
     const offInserted = ctx.on('agent/inbox/inserted', onUserMessage)
@@ -431,8 +462,8 @@ export function apply(ctx, config = {}) {
 export const __internals = {
   ENTRY_ID,
   FAST_HEADER,
-  FAST_MODEL_RE,
-  FAST_PROVIDER_RE,
+  GPT_FAMILY_RE,
+  isGptModel,
   readSessions,
   objectiveOf,
   sessionIdOf,

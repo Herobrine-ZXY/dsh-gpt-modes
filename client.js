@@ -5,8 +5,11 @@
  *
  *   ∞ 持续   — per-conversation simulated persistent mode (DSH goal auto-continue,
  *              works for every model; implemented in the Host half).
- *   ⚡ 1.5×  — per-conversation OpenAI fast mode, shown only for GPT models on
- *              routes that can carry service_tier=fast.
+ *   ⚡ 1.5×  — per-conversation OpenAI fast mode for GPT-family models. The
+ *              eligible providers are discovered from DSH's provider metadata
+ *              (providers whose requests go through llm-pi-ai); Host's fetch
+ *              patch adds service_tier=fast and falls back automatically when a
+ *              provider rejects it.
  *
  * Both switches are stored in this plugin's Config (`sessions`), written through
  * the config form so the Host's live volatile reference updates immediately.
@@ -20,8 +23,7 @@ window.__ModuleLoader__.load({
     const ENTRY_ID = 'gpt-modes'
     const STYLE_ID = 'dsh-gpt-modes-style'
     const SESSION_ID_RE = /^[A-Za-z0-9_.:-]+$/
-    const FAST_PROVIDER_RE = /^(?:openai|openai-codex|tokens-anywhere)(?:[-._].*)?$/i
-    const FAST_MODEL_RE = /^gpt-6\.[23]-(?:astra|sol)(?:[-._].*)?$/i
+    const GPT_FAMILY_RE = /^(?:gpt|chatgpt|o\d)(?:[-._]|$)/i
 
     const CSS = `
 .gm-bar{display:inline-flex;align-items:center;gap:6px;margin-right:6px}
@@ -127,9 +129,31 @@ window.__ModuleLoader__.load({
     }
 
     function ModesBar(props) {
-      const { sessionId, form, models } = props
+      const { sessionId, form, models, loadFastProviders } = props
       const [pending, setPending] = React.useState('')
       const [error, setError] = React.useState('')
+      const [fastProviders, setFastProviders] = React.useState(() => new Set())
+
+      React.useEffect(() => {
+        let cancelled = false
+        if (typeof loadFastProviders !== 'function') return undefined
+        Promise.resolve()
+          .then(() => loadFastProviders())
+          .then((result) => {
+            if (cancelled || !result || result.ok !== true || !Array.isArray(result.value)) return
+            const eligible = new Set()
+            for (const entry of result.value) {
+              if (entry && typeof entry.provider === 'string' && entry.settingsNs === 'llm-pi-ai') {
+                eligible.add(entry.provider)
+              }
+            }
+            setFastProviders(eligible)
+          })
+          .catch(() => {})
+        return () => {
+          cancelled = true
+        }
+      }, [loadFastProviders])
 
       const formSnapshot = React.useSyncExternalStore(
         React.useCallback((listener) => form.subscribe(listener), [form]),
@@ -185,7 +209,7 @@ window.__ModuleLoader__.load({
       const current = directorySnapshot !== null && typeof directorySnapshot === 'object' ? directorySnapshot.current : undefined
       const provider = String(current && current.provider ? current.provider : '')
       const model = String(current && current.model ? current.model : '').toLowerCase()
-      const canFast = FAST_PROVIDER_RE.test(provider) && FAST_MODEL_RE.test(model)
+      const canFast = GPT_FAMILY_RE.test(model) && fastProviders.has(provider)
       const busy = pending !== ''
 
       function toggle(key) {
@@ -222,7 +246,7 @@ window.__ModuleLoader__.load({
           'aria-label': fast ? '1.5 倍加速：已开启' : '1.5 倍加速：已关闭',
           title: fast
             ? '1.5× 加速已开启：通过 service_tier=fast 更快生成 token（仅 GPT；用量更高）。'
-            : '1.5× 加速（GPT）：通过 service_tier=fast 更快生成 token，仅对 OpenAI / Tokens Anywhere 的 GPT-6.3 Astra、GPT-6.2 Astra、GPT-6.2 Sol 生效。',
+            : '1.5× 加速（GPT）：对支持该能力的 GPT 路由发送 service_tier=fast；提供商不支持时会自动回退到标准模式。',
           disabled: busy,
           onClick: () => toggle('fast'),
         },
@@ -255,19 +279,28 @@ window.__ModuleLoader__.load({
       } catch {
         models = undefined
       }
+      let loadFastProviders
+      try {
+        const remote = ctx.remote
+        if (remote && remote.llm && typeof remote.llm.listConfigurableProviders === 'function') {
+          loadFastProviders = () => remote.llm.listConfigurableProviders()
+        }
+      } catch {
+        loadFastProviders = undefined
+      }
       ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
         name: 'conversation.input.right',
         id: 'gpt-modes',
         order: 46,
         label: () => 'GPT modes',
       }, function SlotComponent(props) {
-        return h(ModesBar, { ...props, form, models })
+        return h(ModesBar, { ...props, form, models, loadFastProviders })
       }))
     }
 
     return {
       apply,
-      inject: ['slots', 'configForms', 'modelDirectories'],
+      inject: ['slots', 'configForms', 'modelDirectories', 'remote', 'remote.llm'],
       __internals: { ENTRY_ID, sessionsOf, revisionOf, normalizeSessions, writeSession },
     }
   },

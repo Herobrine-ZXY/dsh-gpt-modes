@@ -5,17 +5,14 @@
 import assert from 'node:assert/strict'
 import { __internals, apply } from '../index.js'
 
-const { FAST_HEADER, FAST_MODEL_RE, FAST_PROVIDER_RE, rewriteRequest, objectiveOf, readSessions } = __internals
+const { FAST_HEADER, isGptModel, rewriteRequest, objectiveOf, readSessions } = __internals
 
 /* ---------- pure helpers ---------- */
-assert.equal(FAST_MODEL_RE.test('gpt-6.3-astra'), true)
-assert.equal(FAST_MODEL_RE.test('gpt-6.2-astra'), true)
-assert.equal(FAST_MODEL_RE.test('gpt-6.2-sol'), true)
-assert.equal(FAST_MODEL_RE.test('claude-opus-5.5'), false)
-assert.equal(FAST_PROVIDER_RE.test('openai'), true)
-assert.equal(FAST_PROVIDER_RE.test('openai-codex'), true)
-assert.equal(FAST_PROVIDER_RE.test('tokens-anywhere-gpt'), true)
-assert.equal(FAST_PROVIDER_RE.test('cephalon'), false)
+assert.equal(isGptModel('gpt-6.3-astra'), true)
+assert.equal(isGptModel('gpt-7-preview'), true, 'future GPT versions must be eligible without a code change')
+assert.equal(isGptModel('o3'), true)
+assert.equal(isGptModel('chatgpt-4o'), true)
+assert.equal(isGptModel('claude-opus-5.5'), false)
 
 const objective = objectiveOf({ role: 'user', content: [{ type: 'text', text: '  build X  ' }, { type: 'image' }] })
 assert.equal(objective, 'build X')
@@ -97,9 +94,22 @@ const ctx = {
 const config = { sessions: [{ sessionId: 's1', fast: true, persistent: true }], maxGoalRounds: 7 }
 
 const realFetch = globalThis.fetch
+const fetchCalls = []
 let seenFetch = null
 globalThis.fetch = async (input, init) => {
+  fetchCalls.push({ input, init })
   seenFetch = { input, init }
+  // Simulate a provider that rejects OpenAI's service_tier field.
+  if (init && typeof init.body === 'string') {
+    try {
+      const parsed = JSON.parse(init.body)
+      if (parsed.model === 'gpt-fallback-test' && parsed.service_tier === 'fast') {
+        return new Response('service_tier is not supported', { status: 400 })
+      }
+    } catch {
+      // non-JSON request bodies are passed through
+    }
+  }
   return new Response('mock')
 }
 const mockFetch = globalThis.fetch
@@ -122,6 +132,26 @@ const markedResponse = await globalThis.fetch('https://api.openai.com/v1/respons
 assert.equal(await markedResponse.text(), 'mock')
 assert.equal(JSON.parse(seenFetch.init.body).service_tier, 'fast')
 assert.equal(new Headers(seenFetch.init.headers).has(FAST_HEADER), false)
+
+// A provider that rejects service_tier gets one transparent retry without it,
+// and that route/model pair is remembered so later requests skip the rejection.
+fetchCalls.length = 0
+const fallbackInit = {
+  method: 'POST',
+  headers: { [FAST_HEADER]: '1', 'content-type': 'application/json' },
+  body: JSON.stringify({ model: 'gpt-fallback-test', input: 'hi' }),
+}
+const fallbackFirst = await globalThis.fetch('https://api.openai.com/v1/responses', fallbackInit)
+assert.equal(await fallbackFirst.text(), 'mock')
+assert.equal(fetchCalls.length, 2, 'fast attempt + fallback attempt')
+assert.equal(JSON.parse(fetchCalls[0].init.body).service_tier, 'fast')
+assert.equal(JSON.parse(fetchCalls[1].init.body).service_tier, undefined)
+
+fetchCalls.length = 0
+const fallbackSecond = await globalThis.fetch('https://api.openai.com/v1/responses', fallbackInit)
+assert.equal(await fallbackSecond.text(), 'mock')
+assert.equal(fetchCalls.length, 1, 'a known-unsupported route goes straight to the plain request')
+assert.equal(JSON.parse(fetchCalls[0].init.body).service_tier, undefined)
 
 emit('agent/inbox/inserted', { agent, message: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'do the thing' }] } })
 assert.ok(created, 'a goal should be created for a persistent session user message')
@@ -152,6 +182,15 @@ for (const handler of listeners.get('llm-pi-ai/request-headers') || []) {
   handler({ sessionId: 's1', provider: 'openai', model: 'gpt-6.3-astra', purpose: 'title' }, headers3, next)
 }
 assert.equal(headers3.has(FAST_HEADER), false)
+
+// Eligibility comes from the GPT family, not from a provider-name allowlist.
+// Only adapters that actually invoke our llm-pi-ai marker hook send this event;
+// a new provider therefore works without editing the plugin.
+const headers4 = new Headers()
+for (const handler of listeners.get('llm-pi-ai/request-headers') || []) {
+  handler({ sessionId: 's1', provider: 'some-future-provider', model: 'gpt-7-preview' }, headers4, next)
+}
+assert.equal(headers4.get(FAST_HEADER), '1')
 
 // Toggling persistent off pauses the goal this plugin created and syncs activation.
 config.sessions = [{ sessionId: 's1', fast: true, persistent: false }]
