@@ -130,6 +130,99 @@ function isGptModel(model) {
   return typeof model === 'string' && GPT_FAMILY_RE.test(model)
 }
 
+/**
+ * Fast-mode wire value. The Codex (ChatGPT subscription) catalog names the
+ * 1.5× tier `priority`; the public OpenAI API accepts `priority` and the
+ * `fast` alias alike. Non-Codex routes keep the previous `fast` value.
+ */
+const CODEX_FAST_TIER = 'priority'
+const CODEX_RESPONSES_RE = /\/backend-api\/codex\/responses(?:\?|#|$)/i
+const CODEX_SOCKET_RE = /^(?:wss?|https?):\/\/[^/]*chatgpt\.com\/backend-api\/codex\/responses(?:[?#]|$)/i
+const ZSTD_LEVEL = 3
+const WS_HUB_KEY = Symbol.for('dsh-gpt-modes.ws-hub')
+
+function serviceTierForUrl(url) {
+  return CODEX_RESPONSES_RE.test(String(url ?? '')) ? CODEX_FAST_TIER : 'fast'
+}
+
+function loadNodeZlib() {
+  try {
+    if (typeof process !== 'undefined' && typeof process.getBuiltinModule === 'function') {
+      return process.getBuiltinModule('node:zlib')
+    }
+  } catch {
+    // zstd is optional; without it the compressed-body path is left untouched
+  }
+  return undefined
+}
+
+function hasZstdBody(headers) {
+  const value = headers.get('content-encoding')
+  return typeof value === 'string' && /(?:^|,)\s*zstd\s*(?:,|$)/i.test(value)
+}
+
+function bodyBytes(body) {
+  if (body === null || body === undefined) return undefined
+  if (body instanceof Uint8Array) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
+  if (body instanceof ArrayBuffer) return new Uint8Array(body)
+  if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(body)) {
+    return new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
+  }
+  return undefined
+}
+
+function decodeZstd(bytes) {
+  const zlib = loadNodeZlib()
+  if (zlib === undefined || typeof zlib.zstdDecompressSync !== 'function') return undefined
+  try {
+    return zlib.zstdDecompressSync(bytes).toString('utf8')
+  } catch {
+    return undefined
+  }
+}
+
+function encodeZstd(text) {
+  const zlib = loadNodeZlib()
+  if (zlib === undefined || typeof zlib.zstdCompressSync !== 'function') return undefined
+  try {
+    return new Uint8Array(zlib.zstdCompressSync(Buffer.from(text, 'utf8'), {
+      params: { [zlib.constants.ZSTD_c_compressionLevel]: ZSTD_LEVEL },
+    }))
+  } catch {
+    return undefined
+  }
+}
+
+function hasFastMarker(headers) {
+  try {
+    if (typeof Headers !== 'undefined' && headers instanceof Headers) return headers.has(FAST_HEADER)
+    if (headers !== null && typeof headers === 'object') {
+      for (const key of Object.keys(headers)) {
+        if (String(key).toLowerCase() === FAST_HEADER) return true
+      }
+    }
+  } catch {
+    // ignore malformed header containers
+  }
+  return false
+}
+
+function stripFastMarker(headers) {
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+    const copy = new Headers(headers)
+    copy.delete(FAST_HEADER)
+    return copy
+  }
+  if (headers !== null && typeof headers === 'object') {
+    const copy = {}
+    for (const [key, value] of Object.entries(headers)) {
+      if (String(key).toLowerCase() !== FAST_HEADER) copy[key] = value
+    }
+    return copy
+  }
+  return headers
+}
+
 function patchInitHeaders(input, init) {
   const isRequest = typeof Request !== 'undefined' && input instanceof Request
   const headers = isRequest ? new Headers(input.headers) : new Headers(init && init.headers ? init.headers : undefined)
@@ -150,44 +243,88 @@ async function rewriteRequest(input, init) {
     return { isRequest, url, changed: false, headers }
   }
 
-  let rawBody
+  let rawText
+  let rawBytes
+  const zstd = hasZstdBody(headers)
   if (isRequest) {
     try {
-      rawBody = await input.clone().text()
+      if (zstd) rawBytes = new Uint8Array(await input.clone().arrayBuffer())
+      else rawText = await input.clone().text()
     } catch {
-      rawBody = undefined
+      rawText = undefined
+      rawBytes = undefined
     }
-  } else if (init && typeof init.body === 'string') rawBody = init.body
-
-  if (typeof rawBody !== 'string') {
-    return { isRequest, url, changed: false, headers }
+  } else if (init) {
+    if (typeof init.body === 'string') rawText = init.body
+    else if (zstd) rawBytes = bodyBytes(init.body)
   }
 
   let body
-  try {
-    body = JSON.parse(rawBody)
-  } catch {
-    return { isRequest, url, changed: false, headers }
+  let rawBody = rawText
+  if (rawText !== undefined) {
+    try {
+      body = JSON.parse(rawText)
+    } catch {
+      body = undefined
+    }
+  } else if (rawBytes !== undefined) {
+    const decoded = decodeZstd(rawBytes)
+    if (decoded !== undefined) {
+      rawBody = decoded
+      try {
+        body = JSON.parse(decoded)
+      } catch {
+        body = undefined
+      }
+    }
   }
   if (body === null || typeof body !== 'object' || !isGptModel(body.model)) {
     return { isRequest, url, changed: false, headers }
   }
+  if (body.service_tier !== undefined) {
+    return { isRequest, url, changed: false, headers }
+  }
 
-  body.service_tier = 'fast'
+  body.service_tier = serviceTierForUrl(url)
   const text = JSON.stringify(body)
   headers.delete('content-length')
-  return { isRequest, url, changed: true, headers, text, originalText: rawBody, model: String(body.model) }
+  if (rawBytes !== undefined) {
+    const payload = encodeZstd(text)
+    if (payload === undefined) return { isRequest, url, changed: false, headers }
+    return {
+      isRequest,
+      url,
+      changed: true,
+      headers,
+      payload,
+      originalPayload: rawBytes,
+      model: String(body.model),
+      tier: body.service_tier,
+    }
+  }
+  return {
+    isRequest,
+    url,
+    changed: true,
+    headers,
+    text,
+    originalText: rawBody,
+    model: String(body.model),
+    tier: body.service_tier,
+  }
 }
 
 function acquireFetchPatch(logOnce) {
   const g = globalThis
   let hub = g[HUB_KEY]
   if (hub === undefined || hub === null) {
-    hub = { users: 0, original: undefined, wrapper: undefined, unsupported: new Set() }
+    hub = { users: 0, original: undefined, wrapper: undefined, unsupported: new Set(), injected: new Set() }
     g[HUB_KEY] = hub
   }
   if (!(hub.unsupported instanceof Set)) hub.unsupported = new Set()
+  if (!(hub.injected instanceof Set)) hub.injected = new Set()
   const unsupported = hub.unsupported
+  const injected = hub.injected
   const users = hub.users
   if (users === 0) {
     const original = g.fetch
@@ -201,26 +338,39 @@ function acquireFetchPatch(logOnce) {
       }
       if (rewritten === undefined || rewritten === null) return original.call(this, input, init)
 
-      const { isRequest, url, changed, headers, text, originalText, model } = rewritten
-      const send = (bodyText) => {
+      const { isRequest, url, changed, headers, text, payload, originalText, originalPayload, model, tier } = rewritten
+      const send = (bodyValue) => {
         if (isRequest) {
           const nextInit = { headers }
-          if (bodyText !== undefined) nextInit.body = bodyText
+          if (bodyValue !== undefined) nextInit.body = bodyValue
           return original.call(this, new Request(input, nextInit))
         }
         const nextInit = { ...(init || {}), headers }
-        if (bodyText !== undefined) nextInit.body = bodyText
+        if (bodyValue !== undefined) nextInit.body = bodyValue
         return original.call(this, input, nextInit)
       }
 
       if (!changed) return send(undefined)
 
+      const hasPayload = payload !== undefined
+      const fastBody = hasPayload ? payload : text
+      const originalBody = hasPayload ? originalPayload : originalText
       // Key a learned rejection by endpoint + model. If this route already
       // rejected service_tier, don't pay for the failed attempt again.
       const key = `${String(url).split('?')[0]} ${String(model).toLowerCase()}`
-      if (unsupported.has(key)) return send(originalText)
+      if (unsupported.has(key)) return send(originalBody)
+      if (!injected.has(key)) {
+        injected.add(key)
+        if (typeof logOnce === 'function') {
+          try {
+            logOnce(`fast mode: service_tier=${String(tier)} injected into ${String(url).split('?')[0]} for ${String(model)}`)
+          } catch {
+            // ignore logging failures
+          }
+        }
+      }
 
-      const first = await send(text)
+      const first = await send(fastBody)
       if (first.ok || ![400, 404, 422].includes(first.status)) return first
 
       // The provider may not know service_tier. Retry the same request without
@@ -231,12 +381,12 @@ function acquireFetchPatch(logOnce) {
       } catch {
         // best effort
       }
-      const second = await send(originalText)
+      const second = await send(originalBody)
       if (second.ok) {
         unsupported.add(key)
         if (typeof logOnce === 'function') {
           try {
-            logOnce(`service_tier=fast rejected by ${key}; using standard mode for this route`)
+            logOnce(`service_tier=${String(tier)} rejected by ${key}; using standard mode for this route`)
           } catch {
             // ignore logging failures
           }
@@ -256,6 +406,87 @@ function acquireFetchPatch(logOnce) {
       hub.users = 0
       if (g.fetch === hub.wrapper) g.fetch = hub.original
       hub.wrapper = undefined
+    }
+  }
+}
+
+/**
+ * pi-ai's openai-codex transport sends its request body over a WebSocket
+ * (`response.create` frames) and never goes through fetch. Wrap the global
+ * WebSocket constructor while this plugin is mounted so marked Codex
+ * handshakes get `service_tier: "priority"` injected into their JSON frames.
+ * All other sockets pass through unchanged.
+ */
+function acquireWebSocketPatch(logOnce) {
+  const g = globalThis
+  let hub = g[WS_HUB_KEY]
+  if (hub === undefined || hub === null) {
+    hub = { users: 0, original: undefined, patched: undefined }
+    g[WS_HUB_KEY] = hub
+  }
+  const users = hub.users
+  if (users === 0 && typeof g.WebSocket === 'function') {
+    const Original = g.WebSocket
+    const injected = new Set()
+    const WS_FAST = Symbol('dsh-gpt-modes.ws-fast')
+    const Patched = class DshGptModesWebSocket extends Original {
+      constructor(...args) {
+        let fast = false
+        try {
+          const target = args[1]
+          if (target !== null && typeof target === 'object' && !Array.isArray(target) && hasFastMarker(target.headers)) {
+            fast = CODEX_SOCKET_RE.test(String(args[0] === undefined ? '' : args[0]))
+            if (fast) args[1] = { ...target, headers: stripFastMarker(target.headers) }
+          }
+        } catch {
+          fast = false
+        }
+        super(...args)
+        if (fast) this[WS_FAST] = true
+      }
+
+      send(data) {
+        if (this[WS_FAST] === true && typeof data === 'string') {
+          try {
+            const body = JSON.parse(data)
+            if (body !== null && typeof body === 'object' && body.type === 'response.create'
+              && isGptModel(body.model) && body.service_tier === undefined) {
+              body.service_tier = CODEX_FAST_TIER
+              data = JSON.stringify(body)
+              const key = `ws ${String(body.model).toLowerCase()}`
+              if (!injected.has(key)) {
+                injected.add(key)
+                if (typeof logOnce === 'function') {
+                  try {
+                    logOnce(`fast mode: service_tier=${CODEX_FAST_TIER} injected into the Codex WebSocket request for ${String(body.model)}`)
+                  } catch {
+                    // ignore logging failures
+                  }
+                }
+              }
+            }
+          } catch {
+            // non-JSON frames pass through unchanged
+          }
+        }
+        return super.send(data)
+      }
+    }
+    hub.original = Original
+    hub.patched = Patched
+    g.WebSocket = Patched
+  }
+  hub.users += 1
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    hub.users -= 1
+    if (hub.users <= 0) {
+      hub.users = 0
+      if (hub.original !== undefined && g.WebSocket === hub.patched) g.WebSocket = hub.original
+      hub.original = undefined
+      hub.patched = undefined
     }
   }
 }
@@ -397,7 +628,10 @@ export function apply(ctx, config = {}) {
     return next()
   }
 
-  const releaseFetch = acquireFetchPatch((message) => emitLog(ctx, 'info', message))
+  const logFast = (message) => emitLog(ctx, 'info', message)
+  const releaseFetch = acquireFetchPatch(logFast)
+  const releaseWebSocket = acquireWebSocketPatch(logFast)
+  emitLog(ctx, 'info', 'gpt-modes: fast-mode patch ready (fetch + WebSocket; Codex tier=priority)')
 
   try {
     const offInserted = ctx.on('agent/inbox/inserted', onUserMessage)
@@ -452,9 +686,14 @@ export function apply(ctx, config = {}) {
       } catch {
         // ignore
       }
+      try {
+        releaseWebSocket()
+      } catch {
+        // ignore
+      }
     }, 'gpt-modes: teardown')
   } catch {
-    // The fetch patch stays for this process if effect registration is unavailable.
+    // The fetch/WebSocket patches stay for this process if effect registration is unavailable.
   }
 }
 
@@ -470,4 +709,7 @@ export const __internals = {
   rewriteRequest,
   patchInitHeaders,
   acquireFetchPatch,
+  acquireWebSocketPatch,
+  serviceTierForUrl,
+  CODEX_FAST_TIER,
 }

@@ -16,9 +16,12 @@ DeepSeek Harness（DSH）插件：在输入框右侧加入 **∞ 持续** 和 **
 
 - 对 GPT 家族（`gpt-*`、`chatgpt-*`、`o数字` 系列）显示；不写死具体版本，新 GPT 型号出现后自动适用。
 - 只对 DSH 中可携带内部请求标记的提供商显示（即 provider 元数据里 `settingsNs = "llm-pi-ai"` 的路由），因此 OpenAI、Tokens Anywhere 等 pi-ai 路由会自动可用，WorkBuddy 等自带适配器的路由不会出现假开关。
-- 开启后对推理请求加上 `service_tier: "fast"`（OpenAI fast mode；更快生成 token，但用量/价格更高）。
-- 实现方式：`llm-pi-ai/request-headers` waterfall 给对应请求打内部标记头，Host 侧的 fetch 包装器把标记头换成请求体里的 `service_tier`，不修改内置适配器包。
-- **自动回退**：如果某个提供商拒绝 `service_tier`（HTTP 400/404/422），包装器会立刻去掉该字段重试一次；重试成功后记住该端点+模型不再发送 fast，后续请求直接走标准模式。提供商接受但忽略时才无法从响应区分。
+- 开启后给推理请求加上快速服务层：普通 OpenAI API / 兼容接口用 `service_tier: "fast"`；**ChatGPT Account (openai-codex) 用 `service_tier: "priority"`**（Codex 的 Fast 档在请求体里的实际取值，模型目录里的 `service_tiers[].id` 就是 `priority`，目录另外列出 `fast` 只是别名）。更快生成 token，但用量/价格更高。
+- 实现方式：`llm-pi-ai/request-headers` waterfall 给对应请求打内部标记头，Host 侧**同时包装 `fetch` 和 `WebSocket`**：
+  - `fetch` 包装器把标记头换成请求体里的 `service_tier`，支持明文 JSON 和 Codex SSE 路径的 zstd 压缩请求体；
+  - `openai-codex` 默认 `transport: auto` 会先走 WebSocket，不经过 `fetch`；WebSocket 包装器在带标记的握手连接上，往 `{"type":"response.create",...}` 帧里注入 `service_tier: "priority"`（复用同一连接时每次发送都会注入）。
+- **自动回退**：fetch 路径如果被提供商拒绝 `service_tier`（HTTP 400/404/422），包装器会立刻去掉该字段重试一次；重试成功后记住该端点+模型不再发送 fast，后续请求直接走标准模式。WebSocket 路径没有 HTTP 状态码，若后端拒绝 `service_tier` 会直接以流错误呈现，目前不会自动重试（关掉 1.5× 开关即可回到标准模式）。提供商接受但忽略该字段时无法从响应区分。
+- **生效时机**：Host 侧代码改动后需要重启 DSH（或在 Host 重载插件后）才会生效；已经建立的 Codex WebSocket 连接不会被改写，重启后新建的连接才会带上 `priority`。成功注入时日志会写一条 `fast mode: service_tier=priority injected into ...`（每个路由+模型只记一次）。
 
 ## 安装
 

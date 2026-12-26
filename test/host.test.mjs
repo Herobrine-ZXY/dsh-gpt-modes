@@ -3,6 +3,7 @@
  * No DSH runtime required: a tiny fake ctx exercises the event contracts.
  */
 import assert from 'node:assert/strict'
+import zlib from 'node:zlib'
 import { __internals, apply } from '../index.js'
 
 const { FAST_HEADER, isGptModel, rewriteRequest, objectiveOf, readSessions } = __internals
@@ -37,6 +38,28 @@ const plain = await rewriteRequest('https://tokens-anywhere.com/v1/chat/completi
 assert.equal(JSON.parse(plain.text).service_tier, 'fast')
 
 assert.equal(await rewriteRequest('https://api.openai.com/v1/responses', { method: 'POST', headers: { 'content-type': 'application/json' }, body }), null)
+
+// The Codex (ChatGPT subscription) catalog names the 1.5x tier `priority`.
+const codexStringRewrite = await rewriteRequest('https://chatgpt.com/backend-api/codex/responses', {
+  method: 'POST',
+  headers: { [FAST_HEADER]: '1', 'content-type': 'application/json' },
+  body,
+})
+assert.equal(codexStringRewrite.changed, true)
+assert.equal(JSON.parse(codexStringRewrite.text).service_tier, 'priority')
+
+// Codex SSE requests carry a zstd-compressed body; the wrapper must rewrite it
+// without losing the compression the endpoint expects.
+const codexCompressed = zlib.zstdCompressSync(Buffer.from(body, 'utf8'))
+const codexZstdRewrite = await rewriteRequest('https://chatgpt.com/backend-api/codex/responses', {
+  method: 'POST',
+  headers: { [FAST_HEADER]: '1', 'content-type': 'application/json', 'content-encoding': 'zstd' },
+  body: codexCompressed,
+})
+assert.equal(codexZstdRewrite.changed, true)
+const decodedCodex = JSON.parse(zlib.zstdDecompressSync(codexZstdRewrite.payload).toString('utf8'))
+assert.equal(decodedCodex.service_tier, 'priority')
+assert.equal(decodedCodex.model, 'gpt-6.3-astra')
 
 const claudeBody = JSON.stringify({ model: 'claude-opus-5.5', input: 'hi' })
 const claudeRewrite = await rewriteRequest('https://api.openai.com/v1/responses', {
@@ -94,6 +117,7 @@ const ctx = {
 const config = { sessions: [{ sessionId: 's1', fast: true, persistent: true }], maxGoalRounds: 7 }
 
 const realFetch = globalThis.fetch
+const realWebSocket = globalThis.WebSocket
 const fetchCalls = []
 let seenFetch = null
 globalThis.fetch = async (input, init) => {
@@ -113,8 +137,18 @@ globalThis.fetch = async (input, init) => {
   return new Response('mock')
 }
 const mockFetch = globalThis.fetch
+class FakeWebSocket {
+  constructor(url, options) {
+    this.url = url
+    this.options = options
+    this.sent = []
+  }
+  send(data) { this.sent.push(data) }
+}
+globalThis.WebSocket = FakeWebSocket
 apply(ctx, config)
 const installedFetch = globalThis.fetch
+const installedWebSocket = globalThis.WebSocket
 const emit = (event, ...args) => (listeners.get(event) || []).forEach((handler) => handler(...args))
 
 // A request without our marker must pass straight through (regression: null
@@ -132,6 +166,29 @@ const markedResponse = await globalThis.fetch('https://api.openai.com/v1/respons
 assert.equal(await markedResponse.text(), 'mock')
 assert.equal(JSON.parse(seenFetch.init.body).service_tier, 'fast')
 assert.equal(new Headers(seenFetch.init.headers).has(FAST_HEADER), false)
+
+// A marked Codex WebSocket frame gets the Codex wire value, and the internal
+// marker never reaches the handshake headers.
+assert.notEqual(installedWebSocket, FakeWebSocket)
+const codexSocket = new globalThis.WebSocket('wss://chatgpt.com/backend-api/codex/responses', {
+  headers: { [FAST_HEADER]: '1', authorization: 'Bearer test' },
+})
+assert.equal(hasOwn(codexSocket.options.headers, FAST_HEADER), false, 'marker header must be stripped')
+assert.equal(codexSocket.options.headers.authorization, 'Bearer test')
+codexSocket.send(JSON.stringify({ type: 'response.create', model: 'gpt-6.3-astra', input: [] }))
+assert.equal(JSON.parse(codexSocket.sent[0]).service_tier, 'priority')
+
+const plainSocket = new globalThis.WebSocket('wss://chatgpt.com/backend-api/codex/responses', {
+  headers: { authorization: 'Bearer test' },
+})
+plainSocket.send(JSON.stringify({ type: 'response.create', model: 'gpt-6.3-astra', input: [] }))
+assert.equal(JSON.parse(plainSocket.sent[0]).service_tier, undefined)
+
+let otherSocket = new globalThis.WebSocket('wss://example.com/socket', {
+  headers: { [FAST_HEADER]: '1' },
+})
+otherSocket.send(JSON.stringify({ type: 'response.create', model: 'gpt-6.3-astra', input: [] }))
+assert.equal(JSON.parse(otherSocket.sent[0]).service_tier, undefined, 'non-Codex sockets are untouched')
 
 // A provider that rejects service_tier gets one transparent retry without it,
 // and that route/model pair is remembered so later requests skip the rejection.
@@ -208,6 +265,12 @@ assert.notEqual(installedFetch, mockFetch)
 // Teardown should restore the global fetch.
 for (const cleanup of cleanups) cleanup()
 assert.equal(globalThis.fetch, mockFetch)
+assert.equal(globalThis.WebSocket, FakeWebSocket)
 globalThis.fetch = realFetch
+globalThis.WebSocket = realWebSocket
 
 console.log('gpt-modes host checks passed')
+
+function hasOwn(object, key) {
+  return object !== null && object !== undefined && Object.prototype.hasOwnProperty.call(object, key)
+}

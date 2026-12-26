@@ -245,8 +245,8 @@ window.__ModuleLoader__.load({
           'aria-pressed': fast ? 'true' : 'false',
           'aria-label': fast ? '1.5 倍加速：已开启' : '1.5 倍加速：已关闭',
           title: fast
-            ? '1.5× 加速已开启：通过 service_tier=fast 更快生成 token（仅 GPT；用量更高）。'
-            : '1.5× 加速（GPT）：对支持该能力的 GPT 路由发送 service_tier=fast；提供商不支持时会自动回退到标准模式。',
+            ? '1.5× 加速已开启：发送快速服务层（Codex 为 service_tier=priority，其余 GPT 路由为 fast），更快生成 token（用量更高）。'
+            : '1.5× 加速（GPT）：对支持该能力的 GPT 路由发送快速服务层（Codex 为 priority，其余为 fast）；HTTP 提供商不支持时会自动回退到标准模式。',
           disabled: busy,
           onClick: () => toggle('fast'),
         },
